@@ -14,7 +14,7 @@ from core.database import RomDatabase, RomEntry, format_size
 from core.analyzer import hex_range
 from ui.rom_dialog import RomEditDialog, confirm_delete
 from ui import theme
-from ui.widgets import COLORS, MONO_CSS, set_role, BadgeLabel, CopyField, ZifSocketWidget
+from ui.widgets import COLORS, MONO_CSS, plain_tip, set_role, BadgeLabel, CopyField, ZifSocketWidget
 
 _URL = re.compile(r"https?://[^\s<>\"]+[^\s<>\".,;:!?)\]]")
 # selectable with mouse and keyboard, and links open in the browser
@@ -34,8 +34,10 @@ def _rich(text: str) -> str:
 
 
 def _natural(text: str) -> list:
-    """Sort key that orders embedded numbers by value (Commodore 64 before Commodore 128)."""
-    return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", text)]
+    """Sort key that orders embedded numbers by value (Commodore 64 before Commodore 128).
+
+    Text and numbers alternate (numbers at odd positions), so any two keys can be compared."""
+    return [int(t) if i % 2 else t.casefold() for i, t in enumerate(re.split(r"(\d{1,18})", text))]
 
 
 def machine_sort_key(machine) -> tuple:
@@ -45,7 +47,7 @@ def machine_sort_key(machine) -> tuple:
     makers = [m.strip().split(" ")[0] for m in machine.manufacturer.split("/") if m.strip()] or [""]
     name = machine.name.casefold()
     brand = next((m for m in makers if name.startswith(m.casefold())), makers[0])
-    return _natural(brand) + [""] + _natural(machine.name)
+    return _natural(brand), _natural(machine.name)
 
 
 def _selectable(label: QLabel) -> None:
@@ -115,9 +117,11 @@ class LookupTab(QWidget):
         dl.setSpacing(10)
         self.title = QLabel("Select a machine and ROM")
         self.title.setWordWrap(True)
+        self.title.setTextFormat(Qt.TextFormat.PlainText)     # database text, possibly from someone else's pack
         self.title.setStyleSheet("font-size:16pt; font-weight:700;")
         self.desc = QLabel()
         self.desc.setWordWrap(True)
+        self.desc.setTextFormat(Qt.TextFormat.PlainText)
         set_role(self.desc, "muted")
         dl.addWidget(self.title)
         dl.addWidget(self.desc)
@@ -235,6 +239,7 @@ class LookupTab(QWidget):
     @staticmethod
     def _value_label(big: bool = False) -> QLabel:
         lab = QLabel("—")
+        lab.setTextFormat(Qt.TextFormat.PlainText)
         lab.setWordWrap(True)
         lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         if big:
@@ -274,7 +279,7 @@ class LookupTab(QWidget):
             parent.setFont(0, font)
             parent.setFlags(parent.flags() & ~Qt.ItemFlag.ItemIsSelectable)
             parent.setData(0, ROLE_MACHINE_ID, machine.id)
-            parent.setToolTip(0, machine.manufacturer)
+            parent.setToolTip(0, plain_tip(machine.manufacturer))
             for rom in roms:
                 part = rom.part_numbers[0] if rom.part_numbers else ""
                 label = rom.name + (f"  [{part}]" if part and " " not in part and len(part) <= 12 else "")
@@ -283,7 +288,8 @@ class LookupTab(QWidget):
                     label = "✎ " + label
                 child = QTreeWidgetItem([label, socket, rom.backbit[0].setting if rom.backbit else ""])
                 child.setData(0, ROLE_ROM_ID, rom.id)
-                child.setToolTip(0, rom.description + ("\n(user-added / edited entry)" if rom.is_user_entry else ""))
+                child.setToolTip(0, plain_tip(rom.description +
+                                              ("\n(user-added / edited entry)" if rom.is_user_entry else "")))
                 if rom.is_user_entry:
                     child.setForeground(0, QColor(COLORS["info"]))
                 parent.addChild(child)

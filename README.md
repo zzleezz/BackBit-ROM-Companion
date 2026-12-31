@@ -154,7 +154,8 @@ Notes:
 
 - on a **`v*` tag push** (e.g. `git tag v1.0.0 && git push origin v1.0.0`), which also publishes a GitHub Release with every archive attached.
   The release notes are that version's section of `CHANGELOG.md` (`scripts/release_notes.py`). Add the section
-  before tagging: the tests check the current version has one, and the release fails without it;
+  before tagging: the tests check the current version has one, and the release fails without it. The tag must also
+  match `__version__` in `core/__init__.py`;
 - or manually via **Actions → Build standalone packages → Run workflow**, which leaves the archives as workflow artifacts.
 
 Each job runs the unit tests, builds, and then starts the frozen app headless in a smoke-test mode. The job fails
@@ -193,6 +194,7 @@ assets/                 generated application icons
 scripts/generate_icons.py
 scripts/release_notes.py  GitHub release notes from CHANGELOG.md
 CHANGELOG.md            changes in each release
+constraints.txt         exact package versions used by the GitHub builds
 build.py                PyInstaller packaging
 tests/                  unittest suite
 ```

@@ -16,6 +16,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.analyzer import MAX_FILE_SIZE
 from core.database import RomDatabase
 
 LCD_COLUMNS = 16                 # BackBit 16x2 character LCD
@@ -97,7 +98,10 @@ def entries_from_sha_txt(text: str, source: str = SOURCE_MERGED) -> tuple[list[S
 
 
 def entry_from_file(path: Path | str, limit: int = DEFAULT_LABEL_LIMIT) -> ShaEntry:
+    """Staging entry for a ROM file. Raises ValueError when the file is too large to be a ROM image."""
     path = Path(path)
+    if path.stat().st_size > MAX_FILE_SIZE:
+        raise ValueError(f"larger than {MAX_FILE_SIZE // (1024 * 1024)}MB")
     data = path.read_bytes()
     label = sanitize_label(path.stem.replace("_", " "))[:limit].rstrip()
     return ShaEntry(hashlib.sha1(data).hexdigest(), label, SOURCE_FILE, note=path.name)

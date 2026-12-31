@@ -507,6 +507,8 @@ def compare_images(a: bytes, b: bytes, _try_swap: bool = True, bus_width: int = 
         big, small = (a, b) if a_big else (b, a)
         nb, ns = len(big), len(small)
         big_name, small_name = ("A", "B") if a_big else ("B", "A")
+        # A blank dump "matches" any blank region of the other file, but that says nothing about the chip
+        blank = small.count(small[0]) == ns and big.count(big[0]) != nb
         if nb % ns == 0:
             n = nb // ns
             if big == small * n:
@@ -525,6 +527,8 @@ def compare_images(a: bytes, b: bytes, _try_swap: bool = True, bus_width: int = 
             for k in range(n):
                 seg = big[k * ns:(k + 1) * ns]
                 if seg == small:
+                    if blank:
+                        continue
                     rest = big[:k * ns] + big[(k + 1) * ns:]
                     pad = _pad_kind(rest)
                     where = ("lower half" if k == 0 else "upper half") if n == 2 else f"block at offset 0x{k * ns:X}"
@@ -546,6 +550,10 @@ def compare_images(a: bytes, b: bytes, _try_swap: bool = True, bus_width: int = 
                 "info", "Size normalised",
                 f"Files differ in size ({la:,} vs {lb:,} bytes). File {small_name} was compared with the "
                 f"closest-matching {ns:,}-byte block of File {big_name} (offset 0x{best_slot * ns:X})."))
+            if blank and small_name == "B":
+                r.diagnoses.insert(0, Diagnosis(
+                    "warn", "File B is blank", f"Every byte of File B is 0x{small[0]:02X}, so it can't be used as a "
+                                               f"reference. Check that the right file was loaded."))
             return r
         m = min(la, lb)
         r = diagnose_pair(a[:m], b[:m], bus_width, low_byte_first)

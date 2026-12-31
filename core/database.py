@@ -18,7 +18,9 @@ import copy
 import json
 import os
 import re
+import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,9 +31,11 @@ DEFAULT_DB_PATH = master_db_path()
 PACK_FORMAT = "backbit-rom-pack"
 PACK_VERSION = 1
 VALID_PINS = (24, 28, 32, 40, 42)
+MAX_ROM_SIZE = 64 * 1024 * 1024      # largest size a database entry may have
+MAX_TEXT_SIZE = 32 * 1024 * 1024     # largest sha.txt / JSON pack that is read
 USER_SOURCE = "User entry (Database Manager)"
 
-_SHA_LINE = re.compile(r"^\s*([0-9a-fA-F]{40})(?:\s+\*?(.*?))?\s*$")
+_SHA_LINE = re.compile(r"([0-9a-fA-F]{40})(?:\s+\*?(.*))?$")     # matched against a stripped line
 
 # Pin count of common EPROM / mask ROM types and BackBit menu settings, used to guess a setting's package.
 KNOWN_PINS = {
@@ -315,18 +319,23 @@ class PackImportResult:
     message: str = ""
 
 
+def _text(value) -> str:
+    """Text of an untrusted JSON value (null counts as empty)."""
+    return "" if value is None else str(value)
+
+
 def validate_rom_dict(r: dict) -> tuple[dict | None, str]:
     """Return (normalised master-format ROM dict, "") or (None, error message)."""
     if not isinstance(r, dict):
         return None, "entry is not an object"
-    name = str(r.get("name", "")).strip()
+    name = _text(r.get("name")).strip()
     if not name:
         return None, "missing ROM name"
     try:
         size, pins = int(r.get("size", 0)), int(r.get("pins", 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"{name}: size/pins must be integers"
-    if size <= 0 or size > 64 * 1024 * 1024:
+    if size <= 0 or size > MAX_ROM_SIZE:
         return None, f"{name}: invalid size {size}"
     if pins not in VALID_PINS:
         return None, f"{name}: pins must be one of {VALID_PINS}"
@@ -335,17 +344,20 @@ def validate_rom_dict(r: dict) -> tuple[dict | None, str]:
         return None, f"{name}: invalid SHA-1"
     if crc and not _norm_crc(crc):
         return None, f"{name}: invalid CRC32"
+    for key in ("backbit", "banks"):
+        if not isinstance(r.get(key) or [], list):
+            return None, f"{name}: {key} must be a list"
     backbit = []
     for o in r.get("backbit") or []:
-        if not isinstance(o, dict) or not str(o.get("setting", "")).strip():
+        if not isinstance(o, dict) or not _text(o.get("setting")).strip():
             return None, f"{name}: invalid BackBit setting"
         try:
             opt = {"setting": str(o["setting"]).strip(), "pins": int(o.get("pins", pins)),
-                   "chip": str(o.get("chip", ""))}
-            if str(o.get("warning", "")).strip():
+                   "chip": _text(o.get("chip"))}
+            if _text(o.get("warning")).strip():
                 opt["warning"] = str(o["warning"]).strip()
             backbit.append(normalize_backbit_option(opt))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None, f"{name}: invalid BackBit pin count"
     if not backbit:
         return None, f"{name}: at least one BackBit setting is required"
@@ -354,22 +366,25 @@ def validate_rom_dict(r: dict) -> tuple[dict | None, str]:
         try:
             if not _norm_sha(b.get("sha1")):
                 raise ValueError
-            banks.append({"name": str(b.get("name", "")), "label": str(b.get("label", "")),
-                          "offset": int(b["offset"]), "size": int(b["size"]), "sha1": _norm_sha(b["sha1"]),
+            offset, bank_size = int(b["offset"]), int(b["size"])
+            if offset < 0 or not 0 < bank_size <= MAX_ROM_SIZE:
+                raise ValueError
+            banks.append({"name": _text(b.get("name")), "label": _text(b.get("label")),
+                          "offset": offset, "size": bank_size, "sha1": _norm_sha(b["sha1"]),
                           "crc32": _norm_crc(b.get("crc32"))})
-        except (TypeError, ValueError, KeyError, AttributeError):
+        except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
             return None, f"{name}: invalid bank entry"
 
     def strs(key):
         v = r.get(key) or []
-        return [str(x) for x in (v if isinstance(v, list) else [v])]
+        return [_text(x) for x in (v if isinstance(v, list) else [v])]
 
     out = {
-        "id": str(r.get("id", "")).strip(), "name": name, "label": str(r.get("label", ""))[:64],
-        "description": str(r.get("description", "")), "part_numbers": strs("part_numbers"),
-        "socket": str(r.get("socket", "")), "size": size, "pins": pins, "chip_type": str(r.get("chip_type", "")),
-        "backbit": backbit, "sha1": _norm_sha(sha1), "crc32": _norm_crc(crc), "source": str(r.get("source", "")),
-        "replacement": str(r.get("replacement", "")), "warnings": strs("warnings"), "notes": strs("notes"),
+        "id": _text(r.get("id")).strip(), "name": name, "label": _text(r.get("label"))[:64],
+        "description": _text(r.get("description")), "part_numbers": strs("part_numbers"),
+        "socket": _text(r.get("socket")), "size": size, "pins": pins, "chip_type": _text(r.get("chip_type")),
+        "backbit": backbit, "sha1": _norm_sha(sha1), "crc32": _norm_crc(crc), "source": _text(r.get("source")),
+        "replacement": _text(r.get("replacement")), "warnings": strs("warnings"), "notes": strs("notes"),
     }
     if banks:
         out["banks"] = banks
@@ -416,35 +431,93 @@ class RomDatabase:
         self._builtin_crc: dict[str, list[Match]] = {}
         # sha1 -> list of descriptions (several sha.txt files can describe the same hash)
         self._imported: dict[str, list[str]] = {}
+        self.load_warnings: list[str] = []       # problems found in the user's files, for the UI to show
         self.load()
 
     # ------------------------------------------------------------------ loading
     def load(self) -> None:
+        self.load_warnings = []
         try:
             self._raw = json.loads(self.db_path.read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
             raise DatabaseError(f"ROM database not found: {self.db_path}") from exc
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise DatabaseError(f"ROM database is not valid JSON ({self.db_path}): {exc}") from exc
+        except OSError as exc:
+            raise DatabaseError(f"ROM database could not be read ({self.db_path}): {exc}") from exc
         self._load_overlay()
-        self._apply_overlay(self._raw)
-        self._parse(self._raw)
+        try:
+            self._apply_overlay(self._raw)
+            self._parse(self._raw)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise DatabaseError(f"ROM database has an invalid entry ({self.db_path}): {exc!r}") from exc
         self._load_imported()
+
+    def _read_user_json(self, path: Path) -> dict | None:
+        """Read one of the user's JSON files. A damaged file is set aside (never overwritten) and None returned.
+
+        A file that exists but can't be read raises: carrying on without it would let the next save replace it."""
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except OSError as exc:
+            raise DatabaseError(f"Your data file could not be read. Close any other program using it and try "
+                                f"again.\n\n{path}\n{exc}") from exc
+        except (ValueError, RecursionError):
+            pass
+        self._set_aside(path, f"{path.name} is damaged and was not loaded.", move=True)
+        return None
+
+    def _set_aside(self, path: Path, problem: str, move: bool = False) -> None:
+        """Copy (or move) a damaged user file to a new ``.corrupt`` name so later saves can't destroy its contents."""
+        backup, n = path.with_suffix(".corrupt.json"), 2
+        while backup.exists():
+            backup, n = path.with_suffix(f".corrupt{n}.json"), n + 1
+        try:
+            if move:
+                path.replace(backup)
+            else:
+                shutil.copy2(path, backup)
+        except OSError as exc:
+            raise DatabaseError(f"{problem}\nIt could not be backed up to {backup}: {exc}") from exc
+        self.load_warnings.append(f"{problem}\nThe original was kept as {backup}")
 
     def _load_overlay(self) -> None:
         self._overlay = {"schema_version": 1, "machines": {}, "roms": {}, "deleted": []}
-        if not self.user_db_path.exists():
+        data = self._read_user_json(self.user_db_path)
+        if data is None:
             return
-        try:
-            data = json.loads(self.user_db_path.read_text(encoding="utf-8"))
-            self._overlay["machines"] = dict(data.get("machines", {}))
-            self._overlay["roms"] = dict(data.get("roms", {}))
-            self._overlay["deleted"] = list(data.get("deleted", []))
-        except (OSError, json.JSONDecodeError):
-            try:
-                self.user_db_path.replace(self.user_db_path.with_suffix(".corrupt.json"))
-            except OSError:
-                pass
+        machines, roms, deleted = (data.get(k) or empty for k, empty in
+                                   (("machines", {}), ("roms", {}), ("deleted", [])))
+        bad = [k for k, v, kind in (("machines", machines, dict), ("roms", roms, dict), ("deleted", deleted, list))
+               if not isinstance(v, kind)]
+        if "machines" not in bad:
+            for mid, info in machines.items():
+                if not isinstance(info, dict):
+                    bad.append(f"machine {mid}")
+                    continue
+                clean = {k: _text(info.get(k)) for k in ("name", "manufacturer", "short") if info.get(k)}
+                if isinstance(info.get("year"), int):
+                    clean["year"] = info["year"]
+                self._overlay["machines"][mid] = clean
+        if "roms" not in bad:
+            for rid, entry in roms.items():
+                rom, _err = validate_rom_dict(entry)
+                mid = entry.get("machine_id") if rom else None
+                if not rid or not isinstance(mid, str) or not mid:
+                    bad.append(f"ROM {rid}")
+                    continue
+                self._overlay["roms"][rid] = {**rom, "id": rid, "machine_id": mid}
+        if "deleted" not in bad:
+            self._overlay["deleted"] = [d for d in deleted if isinstance(d, str)]
+        if bad:
+            more = " ..." if len(bad) > 5 else ""
+            self._set_aside(self.user_db_path, f"Part of {self.user_db_path.name} is damaged and was not loaded: "
+                                               f"{', '.join(bad[:5])}{more}.")
+            _atomic_write_json(self.user_db_path, self._overlay)     # so the warning is shown once
 
     def _apply_overlay(self, raw: dict) -> None:
         """Merge user additions/edits/deletions into a master-format dict (idempotent)."""
@@ -512,23 +585,27 @@ class RomDatabase:
 
     def _load_imported(self) -> None:
         self._imported = {}
-        if not self.user_store.exists():
+        data = self._read_user_json(self.user_store)
+        if data is None:
             return
-        try:
-            data = json.loads(self.user_store.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            try:
-                self.user_store.replace(self.user_store.with_suffix(".corrupt.json"))
-            except OSError:
-                pass
+        entries = data.get("entries") or {}
+        if not isinstance(entries, dict):
+            self._set_aside(self.user_store, f"{self.user_store.name} is damaged and was not loaded.", move=True)
             return
-        for sha, descs in data.get("entries", {}).items():
+        for sha, descs in entries.items():
             sha = _norm_sha(sha)
             if sha and isinstance(descs, list):
                 self._imported[sha] = [str(d) for d in descs]
 
-    def _save_imported(self) -> None:
-        _atomic_write_json(self.user_store, {"schema_version": 1, "entries": self._imported})
+    @contextmanager
+    def _undo_on_error(self):
+        """Put the user overlay back if staging or saving fails, so a failed change can't be saved later."""
+        before = copy.deepcopy(self._overlay)
+        try:
+            yield
+        except BaseException:
+            self._overlay = before
+            raise
 
     # ------------------------------------------------------------------ queries
     @property
@@ -599,6 +676,14 @@ class RomDatabase:
                 return mid
         return None
 
+    def _new_machine_id(self, name: str) -> str:
+        """Unused id for a new machine. Different names can share a slug ("Foo" / "Foo+", non-Latin names)."""
+        base = "user_" + slugify(name)
+        mid, n = base, 2
+        while self.machine_by_id(mid) or mid in self._overlay["machines"]:
+            mid, n = f"{base}_{n}", n + 1
+        return mid
+
     def new_rom_id(self, machine_id: str, rom_name: str) -> str:
         base = slugify(f"{machine_id}_{rom_name}")[:60]
         rid, n = base, 2
@@ -611,20 +696,28 @@ class RomDatabase:
         """Add (rom_id=None) or replace a ROM entry. ``rom`` is a master-format ROM dict without 'id'.
 
         Returns whether the master JSON could also be updated (it may be read-only in a packaged build)."""
-        rid = self._stage_rom(machine_name, manufacturer, rom, rom_id)
-        return self._commit(rid, write_master)
+        with self._undo_on_error():
+            rid = self._stage_rom(machine_name, manufacturer, rom, rom_id)
+            return self._commit(rid, write_master)
 
     def _stage_rom(self, machine_name: str, manufacturer: str, rom: dict, rom_id: str | None = None,
-                   short: str = "", year: int | None = None) -> str:
-        """Put one ROM into the overlay without writing anything to disk. Returns its id."""
+                   short: str = "", year: int | None = None, imported: bool = False) -> str:
+        """Put one ROM into the overlay without writing anything to disk. Returns its id.
+
+        ``imported``: from a ROM pack, which may add to a machine you have but not rename or re-credit it."""
         machine_name = machine_name.strip()
         if not machine_name:
             raise ValueError("Machine name is required.")
         if not str(rom.get("name", "")).strip():
             raise ValueError("ROM name is required.")
-        mid = self.machine_id_for_name(machine_name) or ("user_" + slugify(machine_name))
+        mid = self.machine_id_for_name(machine_name) or self._new_machine_id(machine_name)
         info = dict(self._overlay["machines"].get(mid, {}))
         existing_machine = self.machine_by_id(mid)
+        maker = info.get("manufacturer") or (existing_machine.manufacturer if existing_machine else "")
+        if imported and existing_machine:
+            machine_name = existing_machine.name
+        if imported and maker:
+            manufacturer = maker
         info["name"] = machine_name
         if manufacturer.strip():
             info["manufacturer"] = manufacturer.strip()
@@ -652,10 +745,11 @@ class RomDatabase:
     def delete_rom(self, rom_id: str, write_master: bool = True) -> SaveResult:
         if rom_id not in self._roms_by_id:
             raise KeyError(rom_id)
-        self._overlay["roms"].pop(rom_id, None)
-        if rom_id not in self._overlay["deleted"]:
-            self._overlay["deleted"].append(rom_id)
-        return self._commit(rom_id, write_master)
+        with self._undo_on_error():
+            self._overlay["roms"].pop(rom_id, None)
+            if rom_id not in self._overlay["deleted"]:
+                self._overlay["deleted"].append(rom_id)
+            return self._commit(rom_id, write_master)
 
     def _commit(self, rom_id: str, write_master: bool) -> SaveResult:
         _atomic_write_json(self.user_db_path, self._overlay)
@@ -706,18 +800,26 @@ class RomDatabase:
                 data = json.loads(self.read_text_file(source))
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Not a valid JSON file: {exc}") from exc
+            except RecursionError as exc:
+                raise ValueError("Not a ROM pack: the JSON is nested too deeply.") from exc
         if not isinstance(data, dict) or not isinstance(data.get("machines"), list):
             raise ValueError("Not a BackBit ROM pack or ROM database (no 'machines' list).")
         if data.get("format") not in (None, PACK_FORMAT):
             raise ValueError(f"Unknown pack format: {data.get('format')!r}")
-        if int(data.get("format_version", PACK_VERSION) or PACK_VERSION) > PACK_VERSION:
+        version = data.get("format_version") or PACK_VERSION
+        if not isinstance(version, int):
+            raise ValueError(f"Invalid pack format version: {version!r}")
+        if version > PACK_VERSION:
             raise ValueError("This pack was written by a newer version of the app - please update to import it.")
         plan = ImportPlan(label)
         known_sha = {r.sha1 for r in self.all_roms() if r.sha1}
         seen_sha: set[str] = set()
         for m in data["machines"]:
-            if not isinstance(m, dict) or not str(m.get("name", "")).strip():
+            if not isinstance(m, dict) or not _text(m.get("name")).strip():
                 plan.invalid.append("machine without a name")
+                continue
+            if not isinstance(m.get("roms") or [], list):
+                plan.invalid.append(f"{m['name']}: roms must be a list")
                 continue
             year = m.get("year") if isinstance(m.get("year"), int) else None
             for raw in m.get("roms") or []:
@@ -725,7 +827,8 @@ class RomDatabase:
                 if rom is None:
                     plan.invalid.append(f"{m['name']}: {err}")
                     continue
-                item = PackItem(str(m["name"]).strip(), str(m.get("manufacturer", "")), str(m.get("short", "")),
+                item = PackItem(str(m["name"]).strip(), _text(m.get("manufacturer")),
+                                _text(m.get("short")),
                                 year, rom, None)
                 existing = self.rom_by_id(rom["id"]) if rom["id"] else None
                 if existing is not None:
@@ -747,23 +850,24 @@ class RomDatabase:
         """Write a planned import (one disk commit). Conflicts are only replaced when asked to."""
         items = list(plan.to_add) + (list(plan.conflicts) if replace_conflicts else [])
         added = replaced = 0
-        for item in items:
-            rom = dict(item.rom)
-            pack_id = rom.pop("id", "")
-            if item.target_id:
-                rid = item.target_id
-                replaced += 1
-            else:
-                free = pack_id and pack_id not in self._roms_by_id and pack_id not in self._overlay["roms"]
-                rid = pack_id if free else None
-                added += 1
-            if not rom.get("source"):
-                rom["source"] = f"Imported pack: {Path(plan.source).name}"
-            self._stage_rom(item.machine_name, item.manufacturer, rom, rid, item.short, item.year)
-        skipped = plan.total - added - replaced - len(plan.invalid)
         if not items:
-            return PackImportResult(0, 0, skipped, False, "Nothing new to import.")
-        res = self._commit("", write_master)
+            return PackImportResult(0, 0, plan.total - len(plan.invalid), False, "Nothing new to import.")
+        with self._undo_on_error():
+            for item in items:
+                rom = dict(item.rom)
+                pack_id = rom.pop("id", "")
+                if item.target_id:
+                    rid = item.target_id
+                    replaced += 1
+                else:
+                    free = pack_id and pack_id not in self._roms_by_id and pack_id not in self._overlay["roms"]
+                    rid = pack_id if free else None
+                    added += 1
+                if not rom.get("source"):
+                    rom["source"] = f"Imported pack: {Path(plan.source).name}"
+                self._stage_rom(item.machine_name, item.manufacturer, rom, rid, item.short, item.year, imported=True)
+            res = self._commit("", write_master)
+        skipped = plan.total - added - replaced - len(plan.invalid)
         return PackImportResult(added, replaced, skipped, res.master_written, res.message)
 
     # ------------------------------------------------------------------ sha.txt import
@@ -786,6 +890,9 @@ class RomDatabase:
 
     @staticmethod
     def read_text_file(path: Path | str) -> str:
+        """Text of a user-chosen file. Raises ValueError when it is far too large to be a sha.txt or ROM pack."""
+        if Path(path).stat().st_size > MAX_TEXT_SIZE:
+            raise ValueError(f"{Path(path).name} is larger than {MAX_TEXT_SIZE // (1024 * 1024)}MB.")
         raw = Path(path).read_bytes()
         for enc in ("utf-8-sig", "cp1252"):
             try:
@@ -797,22 +904,23 @@ class RomDatabase:
     def import_sha_txt(self, path: Path | str) -> ImportResult:
         entries, invalid = self.parse_sha_txt(self.read_text_file(path))
         result = ImportResult(str(path), lines_read=len(entries) + invalid, invalid=invalid)
+        imported = {sha: list(descs) for sha, descs in self._imported.items()}
         for sha, desc in entries:
-            descs = self._imported.setdefault(sha, [])
+            descs = imported.setdefault(sha, [])
             if any(d.lower() == desc.lower() for d in descs):
                 result.duplicates += 1
             else:
                 descs.append(desc)
                 result.added += 1
         if result.added:
-            self._save_imported()
+            _atomic_write_json(self.user_store, {"schema_version": 1, "entries": imported})
+            self._imported = imported             # only once it is safely on disk
         return result
 
     def clear_imported(self) -> int:
         count = len(self._imported)
+        self.user_store.unlink(missing_ok=True)
         self._imported = {}
-        if self.user_store.exists():
-            self.user_store.unlink()
         return count
 
 

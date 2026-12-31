@@ -15,7 +15,7 @@ from core.analyzer import CHIP_HINTS, AnalysisResult, BankSlice, analyze_file
 from core.database import Match, RomDatabase, format_size
 from ui import theme
 from ui.widgets import set_role
-from ui.widgets import COLORS, BitHealthWidget, CopyField, DropZone, finding_html, mono_font
+from ui.widgets import COLORS, BitHealthWidget, CopyField, DropZone, finding_html, mono_font, plain_tip
 
 ROM_FILTER = "ROM images (*.bin *.rom *.BIN *.ROM *.img *.dump *.hex);;All files (*)"
 
@@ -264,7 +264,7 @@ class InspectorTab(QWidget):
                 f"Socket: <b>{html.escape(rom.socket)}</b> &nbsp;•&nbsp; "
                 f"Part no.: <b>{html.escape(', '.join(rom.part_numbers))}</b><br>"
                 f"Chip: {rom.pins}-pin {html.escape(rom.chip_type)} &nbsp;•&nbsp; BackBit: {opts}{hw_html}<br>"
-                f"<a href='rom:{rom.id}' style='color:{COLORS['info']}'>Open in Machine Lookup →</a></div>")
+                f"<a href='rom:{html.escape(rom.id, quote=True)}' style='color:{COLORS['info']}'>Open in Machine Lookup →</a></div>")
 
     def _ident_html(self, r: AnalysisResult) -> str:
         parts = ["".join(finding_html(f.level, f.text) for f in r.summary)]
@@ -351,7 +351,7 @@ class InspectorTab(QWidget):
                     item.setFont(mono)
                 if col == 4:
                     item.setForeground(QColor(color))
-                    item.setToolTip(ident)
+                    item.setToolTip(plain_tip(ident))
                 if col == 2:
                     item.setToolTip(s.sha1)
                 self.bank_table.setItem(row, col, item)

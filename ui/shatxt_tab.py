@@ -16,7 +16,7 @@ from core.shatxt import (DEFAULT_LABEL_LIMIT, DEFAULT_UPPERCASE, SOURCE_BUILTIN,
                          entries_from_sha_txt, entry_from_file, format_sha_txt, imported_entries, merge_entries,
                          sanitize_label, write_sha_txt)
 from ui import theme
-from ui.widgets import COLORS, MONO_CSS, DropZone, mono_font, set_role
+from ui.widgets import COLORS, MONO_CSS, DropZone, mono_font, plain_tip, set_role
 
 COL_INC, COL_SHA, COL_LABEL, COL_LEN, COL_SRC, COL_NOTE = range(6)
 
@@ -40,6 +40,7 @@ class ShaTxtTab(QWidget):
         self.db = db
         self.entries: list[ShaEntry] = []
         self._last_dir = ""
+        self._message = ""          # result of the last action, shown after the entry count
         self.setAcceptDrops(True)
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -229,7 +230,7 @@ class ShaTxtTab(QWidget):
                 if Path(p).is_file():
                     new.append(entry_from_file(p, self.limit.value()))
                     self._last_dir = str(Path(p).parent)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 errors.append(f"{p}: {exc}")
         first_new = len(self.entries)
         added, dup = merge_entries(self.entries, new)
@@ -251,9 +252,10 @@ class ShaTxtTab(QWidget):
             return
         try:
             new, invalid = entries_from_sha_txt(RomDatabase.read_text_file(path))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Cannot read file", str(exc))
             return
+        self._message = ""
         for e in new:
             e.note = Path(path).name
         added, dup = merge_entries(self.entries, new)
@@ -283,7 +285,7 @@ class ShaTxtTab(QWidget):
             src.setFlags(src.flags() & ~Qt.ItemFlag.ItemIsEditable)
             note = QTableWidgetItem(e.note)
             note.setFlags(note.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            note.setToolTip(e.note)
+            note.setToolTip(plain_tip(e.note))
             for col, item in ((COL_INC, inc), (COL_SHA, sha), (COL_LABEL, label), (COL_LEN, length),
                               (COL_SRC, src), (COL_NOTE, note)):
                 self.table.setItem(row, col, item)
@@ -320,6 +322,7 @@ class ShaTxtTab(QWidget):
         if not 0 <= row < len(self.entries):
             return
         e = self.entries[row]
+        self._message = ""
         if item.column() == COL_INC:
             e.include = item.checkState() == Qt.CheckState.Checked
         elif item.column() == COL_LABEL:
@@ -360,6 +363,7 @@ class ShaTxtTab(QWidget):
                 != QMessageBox.StandardButton.Yes:
             return
         self.entries.clear()
+        self._message = ""
         self.builtin_btn.blockSignals(True)
         self.builtin_btn.setChecked(False)
         self.builtin_btn.blockSignals(False)
@@ -385,11 +389,16 @@ class ShaTxtTab(QWidget):
         if long:
             info += f" • <span style='color:{COLORS['error']}'>{long} label(s) longer than {self.limit.value()} chars</span>"
         self.preview_info.setText(info)
-        self.count_label.setText(f"{len(self.entries):,} entries in staging list")
+        self._show_count()
         self.save_btn.setEnabled(included > 0)
 
     def _status(self, msg: str) -> None:
-        self.count_label.setText(f"{len(self.entries):,} entries in staging list • {msg}")
+        self._message = msg
+        self._show_count()
+
+    def _show_count(self) -> None:
+        tail = f" • {self._message}" if self._message else ""
+        self.count_label.setText(f"{len(self.entries):,} entries in staging list{tail}")
 
     def save(self) -> None:
         included = [e for e in self.entries if e.include]

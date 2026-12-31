@@ -51,6 +51,12 @@ def mono_font(point_size: float = 10) -> QFont:
     return font
 
 
+def plain_tip(text: str) -> str:
+    """Tooltip text shown literally. Qt renders tooltips that look like HTML as HTML, so database, pack and sha.txt
+    text could otherwise pull in images, including from network shares."""
+    return html.escape(text).replace("\n", "<br>") if Qt.mightBeRichText(text) else text
+
+
 def finding_html(level: str, text: str) -> str:
     color = LEVEL_COLORS.get(level, COLORS["text"])
     icon = LEVEL_ICONS.get(level, "•")
@@ -65,6 +71,7 @@ class BadgeLabel(QLabel):
     def __init__(self, text: str = "", variant: str = "primary", point_size: int = 18, parent=None):
         super().__init__(text, parent)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.setStyleSheet(f"font-size:{point_size}pt;")   # colours come from the theme's badge role
         set_role(self, "badge", variant=variant)

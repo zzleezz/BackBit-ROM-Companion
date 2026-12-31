@@ -1,0 +1,13 @@
+# Exact versions used by the GitHub builds, so a new upstream release can't change a build unnoticed.
+# These are the versions v1.0.5 was built with. Update them on purpose, and check the builds, before a release.
+PyQt6==6.12.0
+PyQt6-Qt6==6.12.0
+PyQt6-sip==13.13.0
+altgraph==0.17.5
+macholib==1.16.4
+packaging==26.3
+pefile==2024.8.26
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9
+pywin32-ctypes==0.2.3
+setuptools==84.2.1

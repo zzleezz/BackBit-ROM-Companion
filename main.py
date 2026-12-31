@@ -256,7 +256,7 @@ class MainWindow(QMainWindow):
             return
         try:
             res = self.db.import_sha_txt(path)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Import failed", f"Could not import {path}:\n{exc}")
             return
         self._update_db_label()
@@ -392,11 +392,13 @@ def main() -> int:
     apply_dark_theme(app)
     try:
         db = RomDatabase()
-    except DatabaseError as exc:
+    except (DatabaseError, OSError) as exc:
         QMessageBox.critical(None, APP_NAME, str(exc))
         return 1
     win = MainWindow(db)
     win.show()
+    if db.load_warnings and not os.environ.get("BACKBIT_SMOKE_TEST"):
+        QMessageBox.warning(win, APP_NAME, "\n\n".join(db.load_warnings))
     for arg in sys.argv[1:]:
         if Path(arg).is_file():
             win.open_rom_file(arg)

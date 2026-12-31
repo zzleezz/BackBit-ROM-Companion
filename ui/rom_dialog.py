@@ -13,8 +13,9 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QF
                              QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
                              QVBoxLayout, QWidget)
 
-from core.analyzer import CHIP_HINTS
-from core.database import USER_SOURCE, RomDatabase, RomEntry, guess_pins, normalize_backbit_option, rom_to_dict
+from core.analyzer import CHIP_HINTS, MAX_FILE_SIZE
+from core.database import (MAX_ROM_SIZE, USER_SOURCE, RomDatabase, RomEntry, guess_pins, normalize_backbit_option,
+                           rom_to_dict)
 from core.shatxt import DEFAULT_LABEL_LIMIT, auto_label, sanitize_label
 from ui.widgets import mono_font, set_role, set_state
 
@@ -85,7 +86,7 @@ class RomEditDialog(QDialog):
         self.parts.setPlaceholderText("Comma separated, e.g. 901227-03")
         size_row = QHBoxLayout()
         self.size = QSpinBox()
-        self.size.setRange(1, 16 * 1024 * 1024)
+        self.size.setRange(1, MAX_ROM_SIZE)
         self.size.setSingleStep(1024)
         self.size.setSuffix(" bytes")
         self.size.setValue(8192)
@@ -221,8 +222,13 @@ class RomEditDialog(QDialog):
         if not path:
             return
         try:
+            size = Path(path).stat().st_size
+            if size > MAX_FILE_SIZE:
+                raise ValueError(f"{Path(path).name} is larger than {MAX_FILE_SIZE // (1024 * 1024)}MB.")
+            if size == 0:
+                raise ValueError(f"{Path(path).name} is empty.")
             data = Path(path).read_bytes()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Cannot read file", str(exc))
             return
         self._apply_prefill({"size": len(data), "sha1": hashlib.sha1(data).hexdigest(),
@@ -285,17 +291,29 @@ class RomEditDialog(QDialog):
 
         pins = int(self.pins.currentText())
         eprom = self.eprom_setting.text().strip()
-        mask_opt = {"setting": mask, "pins": pins, "chip": f"Original {self.chip_type.text().strip() or mask}"}
-        old = self.rom.backbit[0] if self.rom and self.rom.backbit else None
-        if old is not None and old.warning and old.setting.upper() == mask.upper():
-            mask_opt["warning"] = self.rom.backbit[0].warning     # keep a curated (e.g. Sinclair) warning
-        # 23128 -> 27128 and the Pin 27 interposer warning (the tester has no 23128 setting)
-        mask_opt = normalize_backbit_option(mask_opt)
+        chip_type = self.chip_type.text().strip()
+        old = rom_to_dict(self.rom)["backbit"] if self.rom else []
+        if old and old[0]["setting"].upper() == mask.upper() and chip_type == self.rom.chip_type.strip():
+            # setting and chip untouched: keep the curated chip text and warning
+            mask_opt = dict(old[0])
+            if pins != self.rom.pins:
+                mask_opt["pins"] = pins
+        else:
+            mask_opt = {"setting": mask, "pins": pins, "chip": f"Original {chip_type or mask}"}
+            if old and old[0].get("warning") and old[0]["setting"].upper() == mask.upper():
+                mask_opt["warning"] = old[0]["warning"]     # keep a curated (e.g. Sinclair) warning
+            # 23128 -> 27128 and the Pin 27 interposer warning (the tester has no 23128 setting)
+            mask_opt = normalize_backbit_option(mask_opt)
         backbit = [mask_opt]
-        if eprom and (eprom.lower() != mask_opt["setting"].lower() or mask_opt.get("warning")):
+        if eprom and len(old) > 1 and old[1]["setting"].upper() == eprom.upper():
+            backbit.append(old[1])
+        elif eprom and (eprom.lower() != mask_opt["setting"].lower() or mask_opt.get("warning")):
             backbit.append(normalize_backbit_option({"setting": eprom, "pins": guess_pins(eprom, pins),
                                                      "chip": f"{eprom} EPROM equivalent"}))
 
+        parts = [p.strip() for p in self.parts.text().split(",") if p.strip()]
+        if self.rom and self.parts.text() == ", ".join(self.rom.part_numbers):
+            parts = list(self.rom.part_numbers)       # untouched: a part number may itself contain a comma
         if self.rom:
             base = rom_to_dict(self.rom)
             base.pop("id", None)
@@ -308,9 +326,9 @@ class RomEditDialog(QDialog):
             source = USER_SOURCE
         base.update({
             "name": name, "label": sanitize_label(self.label.text()), "description": self.description.text().strip() or name,
-            "part_numbers": [p.strip() for p in self.parts.text().split(",") if p.strip()],
+            "part_numbers": parts,
             "socket": self.socket.text().strip(), "size": self.size.value(), "pins": pins,
-            "chip_type": self.chip_type.text().strip(), "backbit": backbit, "sha1": sha or None,
+            "chip_type": chip_type, "backbit": backbit, "sha1": sha or None,
             "crc32": crc.zfill(8) if crc else None, "source": source,
             "replacement": self.replacement.text().strip(),
             "warnings": [w.strip() for w in self.warnings.toPlainText().splitlines() if w.strip()],
@@ -338,12 +356,13 @@ def confirm_delete(parent: QWidget, db: RomDatabase, rom: RomEntry) -> bool:
     """Ask, then delete. Returns True when the entry was removed."""
     if QMessageBox.question(parent, "Delete ROM entry",
                             f"Delete this entry from the database?\n\n{rom.title}\n\n"
-                            "It is removed from your user database and the master JSON file.",
+                            + ("It is removed from your user database and the master JSON file."
+                               if db.master_writable else "It is removed from your copy of the database."),
                             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                             QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
         return False
     try:
-        res = db.delete_rom(rom.id)
+        res = db.delete_rom(rom.id, write_master=db.master_writable)
     except (OSError, KeyError) as exc:
         QMessageBox.critical(parent, "Delete failed", str(exc))
         return False

@@ -3,6 +3,26 @@
 Each release's notes on GitHub are taken from its section below. Add a section for the new version (headed
 `## [x.y.z] - YYYY-MM-DD`) before tagging; the release build fails if the section is missing.
 
+## [Unreleased]
+
+### Security
+- Text from ROM packs and sha.txt files is always shown as plain text. A crafted entry could previously make the
+  app load an image from a network share, which on Windows can expose the user's login hash.
+- Release builds use pinned package and action versions, and only the publishing step can write to the repository.
+
+### Fixes
+- The app no longer fails to start after adding certain manufacturer names (e.g. "Acorn2" next to "Acorn"), or when a
+  user data file is damaged. Damaged files are kept as a backup and reported, and undamaged ROM entries are still loaded.
+- Editing a ROM keeps its curated chip descriptions, BackBit options, hardware warnings and part numbers.
+- Compare: a blank dump is no longer reported as a content match with a reference that has a blank area.
+- Malformed ROM packs show an error instead of closing the app.
+- Machines with similar names ("Foo" / "Foo+") or non-Latin names are no longer merged into one.
+- A change that could not be saved is undone instead of being written by the next save.
+- Importing a ROM pack no longer changes the name or manufacturer of a machine you already have.
+- Files too large to be ROM images are refused in the Add / Edit dialog and the sha.txt tab.
+- The sha.txt tab's status messages stay visible, and deleting a ROM in a packaged build no longer shows a
+  "Partly saved" warning.
+
 ## [1.0.5] - 2026-11-02
 
 v1.0.4 was tagged but never published (a test crashed on the macOS builds), so this release includes all of

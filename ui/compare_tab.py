@@ -292,6 +292,7 @@ class CompareTab(QWidget):
                                    "line into the chip pin and ZIF pin to check.")
         self.chip_combo.currentIndexChanged.connect(lambda _i: self.run_compare())
         self.chip_info = QLabel()
+        self.chip_info.setTextFormat(Qt.TextFormat.PlainText)
         set_role(self.chip_info, "muted")
         self.order_label = QLabel("16-bit dump byte order:")
         self.order_combo = QComboBox()
