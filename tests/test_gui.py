@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 import main as appmain  # noqa: E402
+from core import __version__  # noqa: E402
 from core.database import DEFAULT_DB_PATH, RomDatabase  # noqa: E402
 from qt_helpers import dispose  # noqa: E402
 
@@ -342,7 +343,7 @@ class TestGui(unittest.TestCase):
         self.assertFalse(self.win.windowIcon().isNull())
         self.assertFalse(appmain.app_icon().isNull())
         dlg = AboutDialog(self.db, appmain.APP_NAME, appmain.APP_VERSION, self.win)
-        self.assertEqual(appmain.APP_VERSION, "1.0.5")
+        self.assertEqual(appmain.APP_VERSION, __version__)
         text = " ".join(lbl.text() for lbl in dlg.value_labels.values())
         self.assertIn(str(len(self.db.machines)), dlg.value_labels["Machines"].text())
         self.assertIn(str(self.db.user_db_path.parent), text)

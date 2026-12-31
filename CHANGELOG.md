@@ -3,7 +3,7 @@
 Each release's notes on GitHub are taken from its section below. Add a section for the new version (headed
 `## [x.y.z] - YYYY-MM-DD`) before tagging; the release build fails if the section is missing.
 
-## [Unreleased]
+## [1.0.6] - 2026-12-31
 
 ### Security
 - Text from ROM packs and sha.txt files is always shown as plain text. A crafted entry could previously make the
